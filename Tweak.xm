@@ -3346,7 +3346,11 @@ static NSString *DSCodecTitle(void);
 static NSString *DSIsacTitle(void);
 static void DSIsacSet(BOOL on);
 static void DSAutoTuneRun(void (^done)(NSString *report));
-static NSString *DSScanAndApply(id engine);
+static NSString *DSScanAndApply(id engine, NSInteger lvl);
+static NSInteger DSAgoraDisc(void);   // تأخير الصوت حسب المكتبة: المستوى 0..3
+static BOOL DSAgoraDiscIsOn(void);
+static NSString *DSAgoraDiscTitle(void);
+static void DSAgoraDiscCycle(void);
 static void DSCodecNext(void);
 static void DSAsioSetChorus(BOOL on);
 static BOOL DSZeroLatIsOn(void);
@@ -3755,6 +3759,11 @@ static int DSMenuCols(void) {
              color:DSHex(kCyan) sel:@selector(scanAgoraTap:)]]];
     bar5scan.distribution = UIStackViewDistributionFillEqually; bar5scan.spacing = 6;
 
+    UIStackView *bar5disc = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self neon:DSAgoraDiscTitle() icon:@"waveform"
+             color:(DSAgoraDiscIsOn() ? DSHex(kGreen) : DSHex(kDim)) sel:@selector(discTap:)]]];
+    bar5disc.distribution = UIStackViewDistributionFillEqually; bar5disc.spacing = 6;
+
     UIStackView *bar5s = [[UIStackView alloc] initWithArrangedSubviews:@[
         [self neon:DSAudioBufTitle() icon:@"waveform"
              color:(DSAudioBufIsOn() ? DSHex(kGreen) : DSHex(kDim)) sel:@selector(audioBufTap:)]]];
@@ -3813,7 +3822,7 @@ static int DSMenuCols(void) {
     };
     UIView *cData = [self card:@"ادارة البيانات" color:DSHex(kGreen) buttons:flat(@[bar1])];
     UIView *cNet  = [self card:@"الشبكة · DNS · الاختبار" color:DSHex(kCyan) buttons:flat(@[bar2, bar3, barP, barPing, bar6])];
-    UIView *cChat = [self card:@"الدردشة والصوت" color:DSHex(kPurple) buttons:flat(@[bar4, bar5, bar5d, bar5bc, bar5h, bar5b, bar5c, bar5f, bar5tp, bar5ao, bar5zl, bar5q, bar5s, bar5asio, bar5chorus, bar5ipa, bar5mic, bar5mix, bar5fid, bar5raw, bar5codec, bar5isac, bar5auto, bar5scan, bar5r, bar5t, bar5g, barNtg, bar5e])];
+    UIView *cChat = [self card:@"الدردشة والصوت" color:DSHex(kPurple) buttons:flat(@[bar4, bar5, bar5d, bar5bc, bar5h, bar5b, bar5c, bar5f, bar5tp, bar5ao, bar5zl, bar5q, bar5s, bar5asio, bar5chorus, bar5ipa, bar5mic, bar5mix, bar5fid, bar5raw, bar5codec, bar5isac, bar5auto, bar5scan, bar5disc, bar5r, bar5t, bar5g, barNtg, bar5e])];
     UIView *cKb   = [self card:@"الكيبورد" color:DSHex(kAmber) buttons:flat(@[barK, barK2, barK3, barK4, barK5, barK6])];
 
     UIStackView *main = [[UIStackView alloc] initWithArrangedSubviews:@[_header, stats, _search, _seg, _tv, cData, cNet, cChat, cKb, foot]];
@@ -4297,8 +4306,18 @@ static NSString *DSFindJoinSoundFile(void);   // تصريح مسبق — الت�
     [self presentViewController:a animated:YES completion:nil];
 }
 
+- (void)discTap:(UIButton *)b {   // يدور: OFF ← متوازن ← قوي ← أقصى؛ يُرسل فقط المفاتيح الموجودة فعلاً بالمكتبة المحمّلة، وتلقائياً عند كل روم
+    DSAgoraDiscCycle();
+    [b setTitle:DSAgoraDiscTitle() forState:UIControlStateNormal];
+    [b setTitleColor:(DSAgoraDiscIsOn() ? DSHex(kGreen) : DSHex(kDim)) forState:UIControlStateNormal];
+    if (!DSAgoraDiscIsOn()) { [self toast:@"للرجوع للإعدادات الأصلية أعد فتح اللعبة"]; return; }
+    NSString *warn = (DSAgoraDisc() == 3) ? @" — المستوى الأقصى قيمه أعنف وقد يقطّع الصوت مع النت الضعيف" : @"";
+    [self toast:(gDSLastEngine ? [NSString stringWithFormat:@"طُبِّق على المحرك الحالي — التفاصيل في «اكتشاف مفاتيح Agora»%@", warn]
+                               : [NSString stringWithFormat:@"يُطبَّق أول ما تدخل روم صوت%@", warn])];
+}
+
 - (void)scanAgoraTap:(UIButton *)b {   // فحص ذاكرة المكتبة الحقيقية وقت التشغيل + تطبيق الأنماط المعروفة فقط
-    NSString *report = DSScanAndApply(gDSLastEngine);
+    NSString *report = DSScanAndApply(gDSLastEngine, MAX(DSAgoraDisc(), 1));
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"اكتشاف مفاتيح Agora" message:report preferredStyle:UIAlertControllerStyleAlert];
     NSString *txt = report;
     [a addAction:[UIAlertAction actionWithTitle:@"نسخ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { UIPasteboard.generalPasteboard.string = txt; }]];
@@ -6358,8 +6377,42 @@ static void DSForEachAgoraCString(void (NS_NOESCAPE ^block)(const char *s)) {
         }
     }
 }
-static NSString *DSScanAndApply(id engine) {
+// جدول مطابقة بالاسم الكامل (وليس بجزء من الاسم): يُرسل المفتاح فقط إذا وُجد حرفياً في المكتبة المحمّلة الآن.
+// الأسماء كلها موجودة في AgoraRtcKit 3.7.3 (docs_agora_3.7.3_keys.txt) واتجاهها (تقليل تأخير) واضح من الاسم.
+// القيم اختيارنا وليست موثقة رسمياً، لذلك المستوى 3 فقط يحمل قيماً أعنف قد تسبب تقطيعاً مع النت الضعيف.
+// لو تكرر المفتاح بمستويات مختلفة يُرسل قيمة أعلى مستوى لا يتجاوز المختار. باقي المفاتيح المجهولة تُترك بلا تغيير.
+typedef struct { const char *key; const char *val; int tier; } DSDiscKey;
+static const DSDiscKey kDSDiscTable[] = {
+    // المستوى 1 — متوازن
+    {"rtc.min_playout_delay", "0", 1}, {"rtc.min_playout_delay_speaker", "0", 1},
+    {"che.audio.neteq.acceleration_percent", "50", 1}, {"rtc.max_playout_delay", "300", 1},
+    // المستوى 2 — قوي
+    {"che.audio.neteq.acceleration_percent", "100", 2}, {"che.audio.neteq.acceleration_percent_internal", "100", 2},
+    {"che.audio.neteq.deceleration_percent", "0", 2}, {"che.audio.neteq.deceleration_percent_internal", "0", 2},
+    {"che.audio.neteq.force_stretch", "true", 2}, {"che.audio.neteq.accelerate.opt.enable", "true", 2},
+    {"rtc.max_playout_delay", "150", 2},
+    // المستوى 3 — أقصى (قيم أعنف)
+    {"rtc.max_playout_delay", "100", 3}, {"che.audio.neteq.burst_max_limit_jitter_ms", "80", 3},
+    {"che.audio.neteq.pre_buffer", "0", 3}, {"che.audio.neteq.pre_buffer_max_delay", "0", 3},
+    {"che.audio.neteq.delay_tune", "0", 3}, {"che.audio.neteq.accelerate.min_future_ms", "10", 3},
+    {"che.audio.neteq.accelerate.upper_bound", "100", 3},
+};
+#define DS_DISC_N ((int)(sizeof(kDSDiscTable) / sizeof(kDSDiscTable[0])))
+
+static NSInteger DSAgoraDisc(void) {   // 0 = OFF، 1 = متوازن، 2 = قوي، 3 = أقصى
+    NSInteger l = [NSUserDefaults.standardUserDefaults integerForKey:@"DSAgoraDisc"];
+    return (l < 0 || l > 3) ? 0 : l;
+}
+static BOOL DSAgoraDiscIsOn(void) { return DSAgoraDisc() > 0; }
+static NSString *DSAgoraDiscTitle(void) {
+    NSArray *names = @[@"OFF", @"متوازن", @"قوي", @"أقصى"];
+    return [NSString stringWithFormat:@"تأخير الصوت حسب المكتبة: %@", names[DSAgoraDisc()]];
+}
+
+static NSString *DSScanAndApply(id engine, NSInteger lvl) {
     if (!engine) return @"لا يوجد محرك Agora نشط الآن. ادخل روم أولاً ثم جرّب.";
+    if (lvl < 1) lvl = 1;
+    if (lvl > 3) lvl = 3;
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     __block int found = 0, applied = 0, unknown = 0;
     NSMutableArray<NSString *> *appliedList = [NSMutableArray array];
@@ -6381,13 +6434,31 @@ static NSString *DSScanAndApply(id engine) {
         applied++;
         [appliedList addObject:[NSString stringWithFormat:@"• %@ (%@)", k, human]];
     });
+    // الطبقة الثانية: جدول مطابقة بالاسم الكامل، حسب المستوى المختار. لا يُرسل إلا ما وُجد حرفياً في المكتبة المحمّلة الآن.
+    NSMutableArray<NSString *> *absent = [NSMutableArray array];
+    int tableApplied = 0;
+    for (int i = 0; i < DS_DISC_N; i++) {
+        const DSDiscKey *e = &kDSDiscTable[i];
+        if (e->tier > lvl) continue;
+        BOOL superseded = NO;   // يوجد إدخال لنفس المفتاح بمستوى أعلى (≤ المختار): هو الذي يُرسل
+        for (int j = i + 1; j < DS_DISC_N; j++)
+            if (kDSDiscTable[j].tier <= lvl && strcmp(kDSDiscTable[j].key, e->key) == 0) { superseded = YES; break; }
+        if (superseded) continue;
+        NSString *k = [NSString stringWithUTF8String:e->key];
+        if (![seen containsObject:k]) { [absent addObject:k]; continue; }
+        DSAgoraSetParameters(engine, [NSString stringWithFormat:@"{\"%s\":%s}", e->key, e->val]);
+        applied++; tableApplied++;
+        if (unknown > 0) unknown--;   // كان محسوباً «مجهولاً» في الفحص الأول
+        [appliedList addObject:[NSString stringWithFormat:@"• %s = %s (مستوى %d)", e->key, e->val, e->tier]];
+    }
     atomic_store(&gScanFound, found); atomic_store(&gScanApplied, applied); atomic_store(&gScanUnknown, unknown);
     NSMutableString *r = [NSMutableString string];
     [r appendFormat:@"مفاتيح Agora الموجودة فعلياً في هذي النسخة: %d\n", found];
-    [r appendFormat:@"طُبِّق منها (أنماط معروفة وموثّقة): %d\n", applied];
+    [r appendFormat:@"طُبِّق منها: %d (أنماط معروفة: %d · جدول بالاسم الكامل: %d، المستوى %ld)\n", applied, applied - tableApplied, tableApplied, (long)lvl];
     [r appendFormat:@"تُرك بلا تغيير (اسم غير مفهوم، تجنباً للتخمين): %d\n\n", unknown];
     if (applied) [r appendString:[appliedList componentsJoinedByString:@"\n"]];
     else [r appendString:@"لم يُطبَّق أي شيء هذي المرة."];
+    if (absent.count) [r appendFormat:@"\n\nمن الجدول وغير موجودة في هذي النسخة (لم تُرسل): %@", [absent componentsJoinedByString:@"، "]];
     return r;
 }
 
@@ -6470,6 +6541,7 @@ static NSString *DSAsioReport(void) {
     [m appendFormat:@"• فرض ISAC: %@ — %@\n", gIsacForce ? @"ON" : @"OFF", gIsacForce ? DSRetText(gIsacRet, @"لم يُجرَّب") : @"-"];
     [m appendFormat:@"• اكتشاف Agora: وُجد %u · طُبِّق %u · مجهول %u\n",
         (unsigned)atomic_load(&gScanFound), (unsigned)atomic_load(&gScanApplied), (unsigned)atomic_load(&gScanUnknown)];
+    [m appendFormat:@"• %@\n", DSAgoraDiscTitle()];
     [m appendString:@"\nASIO على ويندوز (كرت صوت جيد):\n• 64 عينة ≈ 1.3ms · 128 ≈ 2.7ms · 256 ≈ 5.3ms\n• ذهاب وعودة نموذجي: 5 – 10ms\n• WASAPI المشترك للمقارنة: 20 – 40ms\n"];
     [m appendFormat:@"\nالنتيجة: %@", verdict];
     if (bt) [m appendString:@"\n⚠️ بلوتوث متصل: يضيف تأخيراً كبيراً لا يقلله أي إعداد — استخدم سماعة سلكية"];
@@ -6735,6 +6807,7 @@ static void DSAgoraApplyParams(id engine) {
     if (gCodecIdx) DSCodecApply(engine);             // تجربة الترميز
     if (gIsacForce) DSIsacApply(engine);              // فرض ISAC (يُطبَّق بعدها فيكون هو الأخير والفعلي لو الاثنان مفعّلان معاً)
     DSAgoraApplyLowLatency(engine, DSAgoraLowLat());
+    if (DSAgoraDisc() > 0) DSScanAndApply(engine, DSAgoraDisc());   // تأخير الصوت حسب المكتبة (المفاتيح الموجودة فعلاً فقط)
     DSAudioApplyAgoraGain(engine);   // تقوية الصوت (Agora الرسمي)
     DSAudioApplyAgoraAdv(engine);    // Agora المتقدم
     DSAgoraOptApplyEngine(engine);   // تحسين Agora (AgoraOpt)
@@ -6757,6 +6830,12 @@ static void DSAgoraLowLatCycle(void) {
     NSInteger next = (DSAgoraLowLat() + 1) % 6;
     [NSUserDefaults.standardUserDefaults setInteger:next forKey:@"DSAgoraLowLat"];
     if (next >= 5) DSZegoApplyConfig();
+    DSAgoraApplyParams(gDSLastEngine);   // لو ما في محرك بعد، يُطبَّق أول ما ينشأ
+}
+
+static void DSAgoraDiscCycle(void) {
+    NSInteger next = (DSAgoraDisc() + 1) % 4;
+    [NSUserDefaults.standardUserDefaults setInteger:next forKey:@"DSAgoraDisc"];
     DSAgoraApplyParams(gDSLastEngine);   // لو ما في محرك بعد، يُطبَّق أول ما ينشأ
 }
 
